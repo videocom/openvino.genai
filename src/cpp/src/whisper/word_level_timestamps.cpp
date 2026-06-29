@@ -4,6 +4,7 @@
 #include "word_level_timestamps.hpp"
 
 #include <fstream>
+#include <set>
 #include <sstream>
 
 #include "debug_utils.hpp"
@@ -576,6 +577,43 @@ std::pair<std::vector<std::string>, std::vector<std::vector<int64_t>>> split_tok
     return {words, word_tokens};
 }
 
+// Scriptio-continua languages: written without spaces between words. OpenAI groups their
+// tokens by unicode codepoint instead of by leading space.
+// https://github.com/openai/whisper/blob/v20250625/whisper/tokenizer.py#L294
+bool is_no_space_language(const std::vector<int64_t>& sot_tokens,
+                          const std::map<std::string, int64_t>& lang_to_id) {
+    static const std::set<std::string> no_space_languages = {"zh", "ja", "th", "lo", "my", "yue"};
+
+    for (const auto& [lang_token, token_id] : lang_to_id) {
+        if (std::find(sot_tokens.begin(), sot_tokens.end(), token_id) == sot_tokens.end()) {
+            continue;
+        }
+        // lang_token format is "<|xx|>"; strip the markers to get the plain language code.
+        std::string code = lang_token;
+        const std::string prefix = "<|";
+        const std::string suffix = "|>";
+        if (code.size() > prefix.size() + suffix.size() && code.compare(0, prefix.size(), prefix) == 0 &&
+            code.compare(code.size() - suffix.size(), suffix.size(), suffix) == 0) {
+            code = code.substr(prefix.size(), code.size() - prefix.size() - suffix.size());
+        }
+        return no_space_languages.count(code) > 0;
+    }
+
+    return false;
+}
+
+// https://github.com/openai/whisper/blob/v20250625/whisper/tokenizer.py#L289
+std::pair<std::vector<std::string>, std::vector<std::vector<int64_t>>> split_to_word_tokens(
+    const std::vector<int64_t>& tokens,
+    ov::genai::Tokenizer& tokenizer,
+    const std::vector<int64_t>& sot_tokens,
+    const std::map<std::string, int64_t>& lang_to_id) {
+    if (is_no_space_language(sot_tokens, lang_to_id)) {
+        return split_tokens_on_unicode(tokens, tokenizer);
+    }
+    return split_tokens_on_spaces(tokens, tokenizer);
+}
+
 std::vector<ov::Tensor> infer_alignments_heads_qks(const std::vector<int64_t>& tokens,
                                                    std::shared_ptr<ov::genai::WhisperDecoder> decoder,
                                                    const ov::Tensor& hidden_state_tensor,
@@ -653,7 +691,7 @@ std::vector<ov::genai::WhisperWordTiming> add_word_level_timestamps(const std::v
 
     const auto alignment_path = find_alignment_path(alignment_heads_qks, n_active_frames, sot_tokens);
 
-    const auto [words, word_tokens] = split_tokens_on_spaces(text_tokens, tokenizer);
+    const auto [words, word_tokens] = split_to_word_tokens(text_tokens, tokenizer, sot_tokens, config.lang_to_id);
 
     auto words_timestamps = match_words_to_alignment_path(words, word_tokens, alignment_path, chunk_time_offset);
 
@@ -691,7 +729,7 @@ std::vector<ov::genai::WhisperWordTiming> add_word_level_timestamps(const std::v
 
     const auto alignment_path = find_alignment_path(alignment_heads_qks, n_active_frames, sot_tokens);
 
-    const auto [words, word_tokens] = split_tokens_on_spaces(text_tokens, tokenizer);
+    const auto [words, word_tokens] = split_to_word_tokens(text_tokens, tokenizer, sot_tokens, config.lang_to_id);
 
     auto words_timestamps = match_words_to_alignment_path(words, word_tokens, alignment_path, chunk_time_offset);
 
